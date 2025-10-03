@@ -1,0 +1,15 @@
+{
+  "expo": {
+    "name": "AI Health App",
+    "slug": "ai-health-app",
+    "scheme": "aihealth",
+    "version": "0.1.0",
+    "sdkVersion": "51.0.0",
+    "orientation": "portrait",
+    "platforms": [
+      "ios",
+      "android",
+      "web"
+    ]
+  }
+}
