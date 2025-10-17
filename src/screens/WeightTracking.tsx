@@ -11,10 +11,16 @@ import {
   Animated,
   Platform,
 } from 'react-native';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
 import { LineChart } from 'react-native-chart-kit';
 import api from '../api/client';
+import { WeightGoalForm } from '../components/WeightGoalForm';
+import { WeightGoalCard } from '../components/WeightGoalCard';
+import { WeightProgressChart } from '../components/WeightProgressChart';
+import { WeightStatsOverview } from '../components/WeightStatsOverview';
+import { WeightEntry, WeightGoal } from '../types/weight';
 
+// Legacy Weight type for backward compatibility
 type Weight = {
   id: number;
   value_kg: string | number;
@@ -170,13 +176,39 @@ export default function WeightTracking({ navigation }: { navigation: any }) {
   const queryClient = useQueryClient();
   const [newWeight, setNewWeight] = useState('');
   const [saving, setSaving] = useState(false);
+  const [showGoalForm, setShowGoalForm] = useState(false);
+  const [editingGoal, setEditingGoal] = useState<WeightGoal | null>(null);
 
+  // Weight entries query (maintaining backward compatibility)
   const { data: weights, isLoading } = useQuery({
     queryKey: ['weight-all'],
     queryFn: async () => {
       const response = await api.get('/weight/');
       return response.data as Weight[];
     },
+  });
+
+  // Weight goals query - get single active goal
+  const { data: goals, isLoading: goalsLoading } = useQuery({
+    queryKey: ['weight-goals'],
+    queryFn: async () => {
+      try {
+        const response = await api.get('/weight/goals/');
+        return response.data as WeightGoal[];
+      } catch (error) {
+        console.warn('Weight goals not available:', error);
+        return [] as WeightGoal[];
+      }
+    },
+  });
+
+  // Get the current active goal (should only be one)
+  const currentGoal = goals?.find(goal => goal.is_active) || goals?.[0];
+
+  console.log('WeightTracking render:', {
+    showGoalForm,
+    currentGoal: currentGoal?.id || 'none',
+    goalsCount: goals?.length || 0
   });
 
   const { data: profile } = useQuery({
@@ -188,6 +220,25 @@ export default function WeightTracking({ navigation }: { navigation: any }) {
       } catch {
         return null;
       }
+    },
+  });
+
+  // Add weight entry mutation
+  const addWeightMutation = useMutation({
+    mutationFn: async (weightData: { value_kg: number; occurred_at: string }) => {
+      const response = await api.post('/weight/', weightData);
+      return response.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['weight-all'] });
+      queryClient.invalidateQueries({ queryKey: ['weight-recent'] });
+      queryClient.invalidateQueries({ queryKey: ['weight-goals'] });
+      setNewWeight('');
+      Alert.alert('Success!', 'Weight entry added successfully! 🎉');
+    },
+    onError: (error: any) => {
+      console.error('Error adding weight:', error);
+      Alert.alert('Error', 'Failed to add weight entry. Please try again.');
     },
   });
 
@@ -203,26 +254,24 @@ export default function WeightTracking({ navigation }: { navigation: any }) {
       return;
     }
 
-    try {
-      setSaving(true);
-      await api.post('/weight/', {
-        value_kg: weightValue,
-        occurred_at: new Date().toISOString(),
-      });
-      
-      await queryClient.invalidateQueries({ queryKey: ['weight-all'] });
-      await queryClient.invalidateQueries({ queryKey: ['weight-recent'] });
-      
-      setNewWeight('');
-      Alert.alert('Success!', 'Weight entry added successfully! 🎉');
-    } catch (error: any) {
-      Alert.alert('Error', 'Failed to add weight entry. Please try again.');
-    } finally {
-      setSaving(false);
-    }
+    addWeightMutation.mutate({
+      value_kg: weightValue,
+      occurred_at: new Date().toISOString(),
+    });
   };
 
-  // Calculate stats
+  // Convert legacy Weight[] to WeightEntry[] for new components
+  const convertToWeightEntries = (weights: Weight[]): WeightEntry[] => {
+    if (!weights) return [];
+    return weights.map(weight => ({
+      id: weight.id,
+      value_kg: typeof weight.value_kg === 'string' ? parseFloat(weight.value_kg) : weight.value_kg,
+      occurred_at: weight.occurred_at,
+      created_at: weight.created_at,
+    }));
+  };
+
+  // Calculate stats (keeping existing logic)
   const getWeightStats = () => {
     if (!weights || weights.length === 0) return null;
 
@@ -246,31 +295,20 @@ export default function WeightTracking({ navigation }: { navigation: any }) {
     ? (stats.current / Math.pow(profile.height_cm / 100, 2))
     : null;
 
-  // Prepare chart data
-  const getChartData = () => {
-    if (!weights || weights.length === 0) return null;
-
-    const sortedWeights = [...weights].reverse().slice(-10); // Last 10 entries
-    const labels = sortedWeights.map((w, i) => {
-      if (sortedWeights.length <= 5) {
-        return new Date(w.occurred_at).toLocaleDateString('en-GB', { 
-          month: 'short', 
-          day: 'numeric' 
-        });
-      }
-      return i % 2 === 0 ? new Date(w.occurred_at).toLocaleDateString('en-GB', { 
-        month: 'short', 
-        day: 'numeric' 
-      }) : '';
-    });
-
-    const data = sortedWeights.map(w => parseFloat(w.value_kg.toString()));
-    
-    return { labels, datasets: [{ data }] };
+  // Handle goal form
+  const handleEditGoal = (goal?: WeightGoal) => {
+    console.log('handleEditGoal called:', goal?.id || 'no goal');
+    setEditingGoal(goal || null);
+    setShowGoalForm(true);
   };
 
-  const chartData = getChartData();
+  const handleCloseGoalForm = () => {
+    console.log('Closing goal form');
+    setEditingGoal(null);
+    setShowGoalForm(false);
+  };
 
+  // Loading state
   if (isLoading) {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#f8f9fa' }}>
@@ -280,23 +318,45 @@ export default function WeightTracking({ navigation }: { navigation: any }) {
     );
   }
 
+  const weightEntries = convertToWeightEntries(weights || []);
+
   return (
     <ScrollView style={{ flex: 1, backgroundColor: '#f8f9fa' }}>
       {/* Header */}
       <View style={{ 
         padding: 20, 
-        paddingTop: 20,
-        background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)'
+        paddingTop: 50,
+        backgroundColor: '#667eea'
       }}>
-        <Text style={{ fontSize: 28, fontWeight: '700', color: '#333', marginBottom: 4 }}>
-          Weight Tracking
-        </Text>
-        <Text style={{ fontSize: 16, color: '#666' }}>
-          Monitor your progress and stay motivated! 💪
-        </Text>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+          <View>
+            <Text style={{ fontSize: 28, fontWeight: '700', color: '#fff', marginBottom: 4 }}>
+              Weight Tracking
+            </Text>
+            <Text style={{ fontSize: 16, color: '#ffffff90' }}>
+              Monitor your progress and stay motivated! 💪
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => setShowGoalForm(true)}
+            style={{
+              backgroundColor: '#fff',
+              paddingHorizontal: 16,
+              paddingVertical: 8,
+              borderRadius: 20,
+            }}
+          >
+            <Text style={{ color: '#667eea', fontWeight: '600', fontSize: 14 }}>
+              {currentGoal ? '📝 Update Goal' : '🎯 Set Goal'}
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       <View style={{ padding: 16 }}>
+        {/* Weight Statistics Overview */}
+        <WeightStatsOverview entries={weightEntries} goals={goals || []} />
+
         {/* Add Weight Section */}
         <View style={{
           backgroundColor: '#fff',
@@ -320,209 +380,156 @@ export default function WeightTracking({ navigation }: { navigation: any }) {
               <TextInput
                 value={newWeight}
                 onChangeText={setNewWeight}
-                placeholder="Enter weight"
+                placeholder="Enter weight (kg)"
                 keyboardType="decimal-pad"
                 style={{
                   borderWidth: 2,
-                  borderColor: '#e9ecef',
+                  borderColor: '#f0f0f0',
                   borderRadius: 12,
                   padding: 16,
-                  fontSize: 18,
-                  backgroundColor: '#f8f9fa',
-                  textAlign: 'center',
+                  fontSize: 16,
+                  backgroundColor: '#fafafa',
                 }}
-                placeholderTextColor="#999"
               />
-              <Text style={{ textAlign: 'center', color: '#666', marginTop: 8, fontSize: 14 }}>
-                kilograms (kg)
-              </Text>
             </View>
-            
             <Pressable
               onPress={addWeight}
-              disabled={saving}
+              disabled={addWeightMutation.isPending}
               style={{
-                backgroundColor: saving ? '#ddd' : '#74b9ff',
-                paddingVertical: 16,
+                backgroundColor: '#667eea',
                 paddingHorizontal: 24,
+                paddingVertical: 16,
                 borderRadius: 12,
-                alignItems: 'center',
-                justifyContent: 'center',
-                minHeight: 56,
+                opacity: addWeightMutation.isPending ? 0.7 : 1,
               }}
             >
-              {saving ? (
-                <ActivityIndicator color="#fff" />
+              {addWeightMutation.isPending ? (
+                <ActivityIndicator size="small" color="#fff" />
               ) : (
-                <Text style={{ color: '#fff', fontWeight: '600', fontSize: 16 }}>
-                  Add ✨
-                </Text>
+                <Text style={{ color: '#fff', fontWeight: '600', fontSize: 16 }}>Add</Text>
               )}
             </Pressable>
           </View>
         </View>
 
-        {/* Stats Cards */}
-        {stats && (
-          <View style={{ flexDirection: 'row', marginBottom: 20, gap: 8 }}>
-            <StatCard
-              title="Current Weight"
-              value={`${stats.current} kg`}
-              color="#74b9ff"
-              icon="⚖️"
-            />
-            <StatCard
-              title="Recent Change"
-              value={stats.weeklyChange ? `${stats.weeklyChange > 0 ? '+' : ''}${stats.weeklyChange.toFixed(1)} kg` : 'N/A'}
-              subtitle="Since last entry"
-              color={!stats.weeklyChange ? '#666' : stats.weeklyChange > 0 ? '#e17055' : '#00b894'}
-              icon={!stats.weeklyChange ? '📊' : stats.weeklyChange > 0 ? '📈' : '📉'}
-            />
-            <StatCard
-              title="Total Change"
-              value={`${stats.totalChange > 0 ? '+' : ''}${stats.totalChange.toFixed(1)} kg`}
-              subtitle={`${stats.entries} entries`}
-              color={stats.totalChange > 0 ? '#e17055' : '#00b894'}
-              icon={stats.totalChange > 0 ? '📈' : '📉'}
+        {/* Current Goal */}
+        {currentGoal && (
+          <View style={{ marginBottom: 20 }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <Text style={{ fontSize: 20, fontWeight: '700', color: '#333' }}>
+                🎯 Your Weight Goal
+              </Text>
+              
+            </View>
+            <WeightGoalCard
+              goal={currentGoal}
+              onEdit={handleEditGoal}
             />
           </View>
         )}
 
-        {/* BMI Section */}
-        {bmi && <BMIIndicator bmi={bmi} />}
+        {/* No Goal State */}
+        {!currentGoal && (
+          <View style={{
+            backgroundColor: '#fff',
+            borderRadius: 16,
+            padding: 24,
+            marginBottom: 20,
+            alignItems: 'center',
+            borderWidth: 1,
+            borderColor: '#e0e0e0',
+          }}>
+            <Text style={{ fontSize: 32, marginBottom: 12 }}>🎯</Text>
+            <Text style={{ fontSize: 16, fontWeight: '600', color: '#333', marginBottom: 8, textAlign: 'center' }}>
+              Set Your Weight Goal
+            </Text>
+            <Text style={{ fontSize: 14, color: '#666', textAlign: 'center', marginBottom: 16, lineHeight: 20 }}>
+              Having a clear goal helps you stay motivated and track your progress effectively.
+            </Text>
+            <Pressable
+              onPress={() => setShowGoalForm(true)}
+              style={{
+                backgroundColor: '#667eea',
+                paddingHorizontal: 24,
+                paddingVertical: 12,
+                borderRadius: 8,
+              }}
+            >
+              <Text style={{ color: '#fff', fontWeight: '600', fontSize: 14 }}>
+                🎯 Set Weight Goal
+              </Text>
+            </Pressable>
+          </View>
+        )}
 
         {/* Progress Chart */}
-        {chartData && chartData.datasets[0].data.length > 1 && (
-          <View style={{
-            backgroundColor: '#fff',
-            padding: 20,
-            borderRadius: 16,
-            marginBottom: 20,
-            borderWidth: 1,
-            borderColor: '#f0f0f0'
-          }}>
-            <Text style={{ fontSize: 18, fontWeight: '600', marginBottom: 16, textAlign: 'center' }}>
-              📈 Progress Chart
-            </Text>
-            
-            <LineChart
-              data={chartData}
-              width={chartWidth - 40}
-              height={220}
-              chartConfig={{
-                backgroundColor: '#ffffff',
-                backgroundGradientFrom: '#ffffff',
-                backgroundGradientTo: '#ffffff',
-                decimalPlaces: 1,
-                color: (opacity = 1) => `rgba(116, 185, 255, ${opacity})`,
-                labelColor: (opacity = 1) => `rgba(0, 0, 0, ${opacity * 0.7})`,
-                style: { borderRadius: 16 },
-                propsForDots: {
-                  r: '4',
-                  strokeWidth: '2',
-                  stroke: '#74b9ff',
-                  fill: '#ffffff'
-                },
-                propsForBackgroundLines: {
-                  strokeDasharray: '',
-                  stroke: '#f0f0f0',
-                  strokeWidth: 1
-                },
-              }}
-              bezier
-              style={{
-                marginVertical: 8,
-                borderRadius: 16,
-              }}
-            />
-          </View>
+        {weightEntries.length > 0 && (
+          <WeightProgressChart entries={weightEntries} goals={goals || []} />
         )}
 
-        {/* Weight History */}
-        {weights && weights.length > 0 && (
-          <View style={{
-            backgroundColor: '#fff',
-            padding: 20,
-            borderRadius: 16,
-            marginBottom: 20,
-            borderWidth: 1,
-            borderColor: '#f0f0f0'
-          }}>
-            <Text style={{ fontSize: 18, fontWeight: '600', marginBottom: 16 }}>
-              📋 Recent Entries
+        {/* BMI Analysis */}
+        {bmi && <BMIIndicator bmi={bmi} />}
+
+        {/* Legacy Stats Cards */}
+        {stats && (
+          <>
+            <Text style={{ fontSize: 20, fontWeight: '700', color: '#333', marginBottom: 16 }}>
+              📈 Quick Stats
             </Text>
             
-            {weights.slice(0, 5).map((weight, index) => (
-              <View key={weight.id} style={{
-                flexDirection: 'row',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                paddingVertical: 12,
-                borderBottomWidth: index < 4 ? 1 : 0,
-                borderBottomColor: '#f0f0f0'
-              }}>
-                <View>
-                  <Text style={{ fontSize: 16, fontWeight: '500' }}>
-                    {weight.value_kg} kg
-                  </Text>
-                  <Text style={{ fontSize: 12, color: '#666' }}>
-                    {new Date(weight.occurred_at).toLocaleDateString('en-GB', {
-                      weekday: 'short',
-                      month: 'short',
-                      day: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit'
-                    })}
-                  </Text>
-                </View>
-                
-                {index === 0 && (
-                  <View style={{
-                    backgroundColor: '#74b9ff20',
-                    paddingHorizontal: 8,
-                    paddingVertical: 4,
-                    borderRadius: 8
-                  }}>
-                    <Text style={{ fontSize: 12, color: '#74b9ff', fontWeight: '500' }}>
-                      Latest
-                    </Text>
-                  </View>
-                )}
-              </View>
-            ))}
-            
-            {weights.length > 5 && (
-              <Text style={{ textAlign: 'center', color: '#666', marginTop: 12, fontSize: 14 }}>
-                ... and {weights.length - 5} more entries
-              </Text>
-            )}
-          </View>
+            <View style={{ flexDirection: 'row', marginBottom: 20 }}>
+              <StatCard
+                title="Current Weight"
+                value={`${stats.current} kg`}
+                icon="⚖️"
+                color="#74b9ff"
+              />
+              <StatCard
+                title="Total Entries"
+                value={stats.entries.toString()}
+                icon="📝"
+                color="#00b894"
+              />
+              <StatCard
+                title="Total Change"
+                value={`${stats.totalChange > 0 ? '+' : ''}${stats.totalChange.toFixed(1)} kg`}
+                subtitle="Since first entry"
+                icon={stats.totalChange >= 0 ? "📈" : "📉"}
+                color={stats.totalChange >= 0 ? "#e17055" : "#00b894"}
+              />
+            </View>
+          </>
         )}
 
         {/* Empty State */}
         {(!weights || weights.length === 0) && (
           <View style={{
             backgroundColor: '#fff',
-            padding: 32,
             borderRadius: 16,
+            padding: 40,
             alignItems: 'center',
-            borderWidth: 1,
-            borderColor: '#f0f0f0'
+            marginBottom: 20,
           }}>
             <Text style={{ fontSize: 48, marginBottom: 16 }}>📊</Text>
-            <Text style={{ fontSize: 18, fontWeight: '600', marginBottom: 8, textAlign: 'center' }}>
+            <Text style={{ fontSize: 18, fontWeight: '600', color: '#333', marginBottom: 8, textAlign: 'center' }}>
               Start Your Weight Journey
             </Text>
             <Text style={{ fontSize: 14, color: '#666', textAlign: 'center', lineHeight: 20 }}>
-              Add your first weight entry above to begin tracking your progress.
-              You'll see beautiful charts and insights as you log more data!
+              Add your first weight entry to begin tracking your progress and set goals to stay motivated!
             </Text>
           </View>
         )}
-
-        {/* Bottom Padding */}
-        <View style={{ height: 40 }} />
       </View>
+
+      {/* Goal Form Modal */}
+      <WeightGoalForm
+        visible={showGoalForm}
+        onClose={handleCloseGoalForm}
+        currentGoal={editingGoal}
+        onSuccess={() => {
+          queryClient.invalidateQueries({ queryKey: ['weight-goals'] });
+        }}
+      />
     </ScrollView>
   );
 }
